@@ -1,5 +1,6 @@
 import os
 import logging
+import requests
 from dotenv import load_dotenv
 from deep_translator import GoogleTranslator
 from telegram import Update
@@ -140,6 +141,7 @@ logger = logging.getLogger(__name__)
 
 
 def contains_korean(text: str) -> bool:
+    """Проверяет, есть ли в тексте корейские символы."""
     return any(HANGUL_RANGE[0] <= ord(ch) <= HANGUL_RANGE[1] for ch in text)
 
 
@@ -154,6 +156,39 @@ def translate_text(text: str) -> tuple[str, str]:
     translator = GoogleTranslator(source=source, target=dest)
     result = translator.translate(text)
     return result, direction
+
+
+def get_alternative_meanings(text: str, source: str, target: str) -> list[str]:
+    try:
+        resp = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={
+                "client": "gtx",
+                "sl": source,
+                "tl": target,
+                "dt": ["t", "bd"],
+                "q": text,
+            },
+            timeout=5,
+        )
+        data = resp.json()
+    except Exception as e:
+        logger.warning(f"Не удалось получить альтернативы: {e}")
+        return []
+
+    alternatives = []
+    if len(data) > 1 and data[1]:
+        for entry in data[1]:
+            if len(entry) > 1 and isinstance(entry[1], list):
+                alternatives.extend(entry[1])
+
+    seen = set()
+    unique = []
+    for word in alternatives:
+        if word not in seen:
+            seen.add(word)
+            unique.append(word)
+    return unique
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -183,11 +218,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         result, direction = translate_text(text)
 
         if contains_korean(text):
+            source, dest = "ko", "ru"
             transcription = transcribe_korean(text)
-            reply = f"{direction}\n{result}\n\n🔊 Произношение: {transcription}"
         else:
+            source, dest = "ru", "ko"
             transcription = transcribe_korean(result)
-            reply = f"{direction}\n{result}\n\n🔊 Произношение: {transcription}"
+
+        reply = f"{direction}\n{result}\n\n🔊 Произношение: {transcription}"
+
+        is_single_word = len(text.strip().split()) == 1
+        if is_single_word:
+            alternatives = get_alternative_meanings(text, source, dest)
+            # убираем из списка то, что уже показали как основной перевод
+            alternatives = [w for w in alternatives if w.lower() != result.lower()]
+            if alternatives:
+                alt_list = ", ".join(alternatives[:8])  # не более 8 штук, чтобы не спамить
+                reply += f"\n\n📖 Другие значения: {alt_list}"
 
         await update.message.reply_text(reply)
     except Exception as e:
